@@ -1,6 +1,7 @@
 package com.mingletron;
 
 import javafx.application.Application;
+import javafx.application.Platform;
 
 import javafx.animation.AnimationTimer;
 import javafx.scene.Scene;
@@ -11,13 +12,13 @@ import javafx.scene.paint.Color;
 import javafx.stage.FileChooser;
 import javafx.stage.Stage;
 import javafx.event.EventHandler;
+import javafx.scene.input.KeyCode;
 import javafx.scene.input.KeyEvent;
 import javafx.scene.control.Button;
 import javafx.scene.control.CheckBox;
 import javafx.scene.control.Label;
 import javafx.scene.control.ColorPicker;
 import java.util.List;
-import java.util.Vector;
 import java.util.stream.Collectors;
 import java.io.Serializable;
 import java.util.ArrayList;
@@ -32,8 +33,8 @@ import java.io.File;
  */
 public class App extends Application {
 
-    double WINDOW_WIDTH = 1000;
-    double WINDOW_HEIGHT = 1000;
+    final double WINDOW_WIDTH = 1000;
+    final double WINDOW_HEIGHT = 1000;
     Canvas canvas;
     float thetaDelta = 0.01f;
     Scene scene3d;
@@ -42,9 +43,8 @@ public class App extends Application {
 
     private Mesh meshCube = new Mesh();
 
-    // System times in millis
-    long t1;
-    long t2;
+    // Last frame time in seconds for delta time calculation
+    double lastFrameTime = 0;
     static String file;
 
     AnchorPane pane;
@@ -52,7 +52,7 @@ public class App extends Application {
     int triangles = 0;
     boolean triangleColourMode = false;
     boolean filledTriangles = false;
-    boolean clipping = true;
+    boolean backfaceCulling = true;
 
     public static void main(String[] args) {
         if (args.length > 0) {
@@ -66,10 +66,20 @@ public class App extends Application {
 
         createMesh();
 
+        // Load mesh from command line if provided
+        if (file != null) {
+            try {
+                meshCube = loadMesh(new File(file));
+                triangles = meshCube.tris.size();
+            } catch (IOException e) {
+                System.err.println("Failed to load mesh: " + e.getMessage());
+            }
+        }
+
         // Projection Matrix
         matProj.m[0][0] = fAspectRatio * fFovRad;
         matProj.m[1][1] = fFovRad;
-        matProj.m[2][2] = fFar / (fFar / fNear);
+        matProj.m[2][2] = fFar / (fFar - fNear);
         matProj.m[3][2] = (-fFar * fNear) / (fFar - fNear);
         matProj.m[2][3] = 1.0f;
         matProj.m[3][3] = 0.0f;
@@ -96,12 +106,17 @@ public class App extends Application {
         var filledCheckBox = new CheckBox();
         filledCheckBox.setText("Filled");
         filledCheckBox.setTextFill(Color.WHITE);
+        var clippingCheckBox = new CheckBox();
+        clippingCheckBox.setText("Culling");
+        clippingCheckBox.setTextFill(Color.WHITE);
+        clippingCheckBox.setSelected(true);
 
         pane.getChildren().add(loadButton);
         pane.getChildren().add(meshLabel);
         pane.getChildren().add(colorPicker);
         pane.getChildren().add(triLabel);
         pane.getChildren().add(filledCheckBox);
+        pane.getChildren().add(clippingCheckBox);
 
         pane.setTopAnchor(meshLabel, 5.0);
         pane.setLeftAnchor(meshLabel, 60.0);
@@ -110,6 +125,8 @@ public class App extends Application {
         pane.setRightAnchor(triLabel, 200.0);
         pane.setLeftAnchor(filledCheckBox, 200.0);
         pane.setTopAnchor(filledCheckBox, 5.0);
+        pane.setLeftAnchor(clippingCheckBox, 300.0);
+        pane.setTopAnchor(clippingCheckBox, 5.0);
 
         scene3d = new Scene(pane);
         primaryStage.setScene(scene3d);
@@ -122,6 +139,10 @@ public class App extends Application {
         filledCheckBox.setOnAction(action -> {
             filledCheckBox.setSelected(!filledTriangles);
             filledTriangles = !filledTriangles;
+        });
+
+        clippingCheckBox.setOnAction(action -> {
+            backfaceCulling = !backfaceCulling;
         });
 
         loadButton.setOnAction(action -> {
@@ -149,12 +170,12 @@ public class App extends Application {
 
         scene3d.setOnKeyPressed(new EventHandler<KeyEvent>() {
             public void handle(KeyEvent e) {
-                String code = e.getCode().toString();
-                if (code.equals("ESCAPE")) {
-                    System.exit(0);
+                if (e.getCode() == KeyCode.ESCAPE) {
+                    Platform.exit();
                 }
 
                 // only add once... prevent duplicates
+                String code = e.getCode().toString();
                 if (!input.contains(code))
                     input.add(code);
             }
@@ -187,11 +208,13 @@ public class App extends Application {
         new AnimationTimer() {
             public void handle(long currentNanoTime) {
 
-                t1 = System.currentTimeMillis();
-                if (t2 - t1 < 50) {
-                    fTheta += thetaDelta;
-                    t2 = System.currentTimeMillis() + 50;
+                // Calculate delta time in seconds
+                double currentTime = currentNanoTime / 1_000_000_000.0;
+                if (lastFrameTime > 0) {
+                    double deltaTime = currentTime - lastFrameTime;
+                    fTheta += thetaDelta * deltaTime * 60.0; // Normalize to ~60fps equivalent
                 }
+                lastFrameTime = currentTime;
 
                 // background image clears canvas
                 gc.setFill(Color.gray(0.5));
@@ -245,73 +268,71 @@ public class App extends Application {
                     line2.y = triTranslated.p[2].y - triTranslated.p[0].y;
                     line2.z = triTranslated.p[2].z - triTranslated.p[0].z;
 
-                    // Calculate Normals
-                    if (clipping) {
-                        normal.x = line1.y * line2.z - line1.z * line2.y;
-                        normal.y = line1.z * line2.x - line1.x * line2.z;
-                        normal.z = line1.x * line2.y - line1.y * line2.x;
+                    // Calculate Normal (always needed for lighting)
+                    normal.x = line1.y * line2.z - line1.z * line2.y;
+                    normal.y = line1.z * line2.x - line1.x * line2.z;
+                    normal.z = line1.x * line2.y - line1.y * line2.x;
 
-                        float l = (float) Math.sqrt(normal.x * normal.x + normal.y * normal.y + normal.z * normal.z);
-                        normal.x /= l;
-                        normal.y /= l;
-                        normal.z /= l;
-                    }
+                    float l = (float) Math.sqrt(normal.x * normal.x + normal.y * normal.y + normal.z * normal.z);
+                    normal.x /= l;
+                    normal.y /= l;
+                    normal.z /= l;
 
-                    // Normals can be used to determine which faces are visible by the camera.
-
-                    if (!clipping || (normal.x * (triTranslated.p[0].x - vCamera.x)
+                    // Backface culling: skip faces pointing away from camera
+                    if (backfaceCulling && (normal.x * (triTranslated.p[0].x - vCamera.x)
                             + normal.y * (triTranslated.p[0].y - vCamera.y)
-                            + normal.z * (triTranslated.p[0].z - vCamera.z) < 0.0)) {
-
-                        // Illumination
-                        Vec3d lightDirection = new Vec3d(0.0f, 0.0f, -1.0f);
-                        float l = (float) Math.sqrt(lightDirection.x * lightDirection.x
-                                + lightDirection.y * lightDirection.y + lightDirection.z * lightDirection.z);
-                        lightDirection.x /= l;
-                        lightDirection.y /= l;
-                        lightDirection.z /= l;
-
-                        float dp = normal.x * lightDirection.x + normal.y * lightDirection.y
-                                + normal.z * lightDirection.z;
-                        triTranslated.colour = calculateColor(meshColor, dp);
-
-                        // Project triangles from 3D --> 2D
-                        triProjected.p[0] = multiplyMatrixVector(triTranslated.p[0], matProj);
-                        triProjected.p[1] = multiplyMatrixVector(triTranslated.p[1], matProj);
-                        triProjected.p[2] = multiplyMatrixVector(triTranslated.p[2], matProj);
-                        triProjected.colour = triTranslated.colour;
-
-                        // Scale into view
-                        triProjected.p[0].x += 1.0f;
-                        triProjected.p[0].y += 1.0f;
-                        triProjected.p[1].x += 1.0f;
-                        triProjected.p[1].y += 1.0f;
-                        triProjected.p[2].x += 1.0f;
-                        triProjected.p[2].y += 1.0f;
-
-                        triProjected.p[0].x *= 0.5f * (float) WINDOW_WIDTH;
-                        triProjected.p[0].y *= 0.5f * (float) WINDOW_HEIGHT;
-                        triProjected.p[1].x *= 0.5f * (float) WINDOW_WIDTH;
-                        triProjected.p[1].y *= 0.5f * (float) WINDOW_HEIGHT;
-                        triProjected.p[2].x *= 0.5f * (float) WINDOW_WIDTH;
-                        triProjected.p[2].y *= 0.5f * (float) WINDOW_HEIGHT;
-
-                        // Store Triangles for sorting
-                         vecTrianglesToRaster.add(
-                             new Triangle(new Vec3d(triProjected.p[0].x, triProjected.p[0].y, triProjected.p[0].z), 
-                             new Vec3d(triProjected.p[1].x, triProjected.p[1].y, triProjected.p[1].z), 
-                             new Vec3d(triProjected.p[2].x, triProjected.p[2].y, triProjected.p[2].z),triProjected.colour));
-    
+                            + normal.z * (triTranslated.p[0].z - vCamera.z) >= 0.0)) {
+                        continue;
                     }
+
+                    // Illumination
+                    Vec3d lightDirection = new Vec3d(0.0f, 0.0f, -1.0f);
+                    l = (float) Math.sqrt(lightDirection.x * lightDirection.x
+                            + lightDirection.y * lightDirection.y + lightDirection.z * lightDirection.z);
+                    lightDirection.x /= l;
+                    lightDirection.y /= l;
+                    lightDirection.z /= l;
+
+                    float dp = normal.x * lightDirection.x + normal.y * lightDirection.y
+                            + normal.z * lightDirection.z;
+                    triTranslated.colour = calculateColor(meshColor, dp);
+
+                    // Project triangles from 3D --> 2D
+                    triProjected.p[0] = multiplyMatrixVector(triTranslated.p[0], matProj);
+                    triProjected.p[1] = multiplyMatrixVector(triTranslated.p[1], matProj);
+                    triProjected.p[2] = multiplyMatrixVector(triTranslated.p[2], matProj);
+                    triProjected.colour = triTranslated.colour;
+
+                    // Scale into view
+                    triProjected.p[0].x += 1.0f;
+                    triProjected.p[0].y += 1.0f;
+                    triProjected.p[1].x += 1.0f;
+                    triProjected.p[1].y += 1.0f;
+                    triProjected.p[2].x += 1.0f;
+                    triProjected.p[2].y += 1.0f;
+
+                    triProjected.p[0].x *= 0.5f * (float) WINDOW_WIDTH;
+                    triProjected.p[0].y *= 0.5f * (float) WINDOW_HEIGHT;
+                    triProjected.p[1].x *= 0.5f * (float) WINDOW_WIDTH;
+                    triProjected.p[1].y *= 0.5f * (float) WINDOW_HEIGHT;
+                    triProjected.p[2].x *= 0.5f * (float) WINDOW_WIDTH;
+                    triProjected.p[2].y *= 0.5f * (float) WINDOW_HEIGHT;
+
+                    // Store Triangles for sorting
+                    vecTrianglesToRaster.add(
+                            new Triangle(new Vec3d(triProjected.p[0].x, triProjected.p[0].y, triProjected.p[0].z),
+                                    new Vec3d(triProjected.p[1].x, triProjected.p[1].y, triProjected.p[1].z),
+                                    new Vec3d(triProjected.p[2].x, triProjected.p[2].y, triProjected.p[2].z),
+                                    triProjected.colour));
 
                 }
 
-                List<Triangle> sortedTriagles = vecTrianglesToRaster.stream()
+                List<Triangle> sortedTriangles = vecTrianglesToRaster.stream()
                         .sorted(Comparator.comparing(Triangle::getAverageZ, Comparator.reverseOrder()))
                         .collect(Collectors.toList());
 
-                
-                for (Triangle sT : sortedTriagles) {
+
+                for (Triangle sT : sortedTriangles) {
                     if (filledTriangles) {
 
 
@@ -353,22 +374,20 @@ public class App extends Application {
     }
 
     // Distance from eyes to screen
-    float fNear = 0.1f;
+    final float fNear = 0.1f;
     // Furthest distance into the screen
-    float fFar = 1000.0f;
+    final float fFar = 1000.0f;
     // Field of view in degrees
-    float fFov = 90.0f;
+    final float fFov = 90.0f;
     // Screen aspect ratio
-    float fAspectRatio = (float) WINDOW_HEIGHT / (float) WINDOW_WIDTH;
+    final float fAspectRatio = (float) WINDOW_HEIGHT / (float) WINDOW_WIDTH;
     // Field of view in Radians
-    float fFovRad = 1.0f / (float) Math.tan(fFov * 0.5f / 180.0f * Math.PI);
+    final float fFovRad = 1.0f / (float) Math.tan(fFov * 0.5f / 180.0f * Math.PI);
     // Projection Matrix
-    Mat4x4 matProj = new Mat4x4();
+    final Mat4x4 matProj = new Mat4x4();
 
     // Rotation angle
     float fTheta;
-
-    boolean setUpDone = false;
 
     Triangle triProjected = new Triangle();
     Triangle triTranslated = new Triangle();
@@ -499,9 +518,9 @@ public class App extends Application {
             this.tris = new ArrayList<>();
         }
 
-        public List<Triangle> add(Triangle t) {
+        public Mesh add(Triangle t) {
             this.tris.add(t);
-            return tris;
+            return this;
         }
 
     }
@@ -517,46 +536,46 @@ public class App extends Application {
         triangles = 0;
         List<Vec3d> vectorList = new ArrayList<Vec3d>();
         var mesh = new Mesh();
-        BufferedReader reader = new BufferedReader(new FileReader(file));
-        String currentLine = "";
-        while ((currentLine = reader.readLine()) != null) {
-            // System.out.println(currentLine);
-            String[] split = currentLine.split(" ");
-            switch (split[0]) {
+        try (BufferedReader reader = new BufferedReader(new FileReader(file))) {
+            String currentLine = "";
+            while ((currentLine = reader.readLine()) != null) {
+                // System.out.println(currentLine);
+                String[] split = currentLine.split(" ");
+                switch (split[0]) {
 
-                case "o":
-                    meshName = split[1];
-                    break;
+                    case "o":
+                        meshName = split[1];
+                        break;
 
-                case "v":
-                    // System.out.println(split);
-                    vectorList
-                            .add(new Vec3d(Float.valueOf(split[1]), Float.valueOf(split[2]), Float.valueOf(split[3])));
-                    break;
-                case "f":
-                    // System.out.println(split);
-                    if (split.length > 4) {
-                        // quads
-                        mesh.add(new Triangle(vectorList.get(getVertIndex(split[1])),
-                                vectorList.get(getVertIndex(split[2])), vectorList.get(getVertIndex(split[3]))));
+                    case "v":
+                        // System.out.println(split);
+                        vectorList
+                                .add(new Vec3d(Float.valueOf(split[1]), Float.valueOf(split[2]), Float.valueOf(split[3])));
+                        break;
+                    case "f":
+                        // System.out.println(split);
+                        if (split.length > 4) {
+                            // quads
+                            mesh.add(new Triangle(vectorList.get(getVertIndex(split[1])),
+                                    vectorList.get(getVertIndex(split[2])), vectorList.get(getVertIndex(split[3]))));
 
-                        mesh.add(new Triangle(vectorList.get(getVertIndex(split[3])),
-                                vectorList.get(getVertIndex(split[4])), vectorList.get(getVertIndex(split[1]))));
+                            mesh.add(new Triangle(vectorList.get(getVertIndex(split[3])),
+                                    vectorList.get(getVertIndex(split[4])), vectorList.get(getVertIndex(split[1]))));
 
-                    } else {
-                        // triangles
-                        mesh.add(new Triangle(vectorList.get(getVertIndex(split[1])),
-                                vectorList.get(getVertIndex(split[2])), vectorList.get(getVertIndex(split[3]))));
+                        } else {
+                            // triangles
+                            mesh.add(new Triangle(vectorList.get(getVertIndex(split[1])),
+                                    vectorList.get(getVertIndex(split[2])), vectorList.get(getVertIndex(split[3]))));
 
-                    }
+                        }
 
+                }
             }
         }
-        reader.close();
         try {
             getMaterial(file);
         } catch (IOException iox) {
-
+            System.err.println("Warning: Could not load material file: " + iox.getMessage());
         }
         return mesh;
     }
@@ -574,23 +593,23 @@ public class App extends Application {
 
     private void getMaterial(File file) throws IOException {
         String matFile = file.getAbsolutePath().replace(".obj", ".mtl");
-        BufferedReader reader = new BufferedReader(new FileReader(matFile));
-        String currentLine = "";
-        while ((currentLine = reader.readLine()) != null) {
-            // System.out.println(currentLine);
-            String[] split = currentLine.split(" ");
-            switch (split[0]) {
-                case "Kd":
-                    meshColor = new Color(Double.parseDouble(split[1]), Double.parseDouble(split[2]),
-                            Double.parseDouble(split[3]), 1.0);
+        try (BufferedReader reader = new BufferedReader(new FileReader(matFile))) {
+            String currentLine = "";
+            while ((currentLine = reader.readLine()) != null) {
+                // System.out.println(currentLine);
+                String[] split = currentLine.split(" ");
+                switch (split[0]) {
+                    case "Kd":
+                        meshColor = new Color(Double.parseDouble(split[1]), Double.parseDouble(split[2]),
+                                Double.parseDouble(split[3]), 1.0);
+                }
             }
         }
-        reader.close();
-
     }
 
     private Color calculateColor(Color colour, float lum) {
-        lum = Math.abs(lum);
+        // Clamp luminance to [0, 1] for valid color values
+        lum = Math.max(0.0f, Math.min(1.0f, lum));
         return new Color(colour.getRed() * lum, colour.getGreen() * lum, colour.getBlue() * lum, 1.0);
     }
 
